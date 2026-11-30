@@ -162,6 +162,20 @@ pub mod ffi {
             thread_tid: u32,
         );
 
+        /// Whether the calling thread has to (re-)send its track descriptors.
+        ///
+        /// Returns `true` once per thread for every tracing session that has
+        /// not seen this thread's descriptors: a session that started after
+        /// the thread's last call, or one whose incremental state was cleared
+        /// (`incremental_state_config` in the trace config).  Descriptors
+        /// sent only once per process would be missing from every session
+        /// that starts later, which leaves its events on tracks that belong
+        /// to no process or thread.
+        ///
+        /// This call is very cheap and will return `false` if trace
+        /// collection is not yet started/enabled.
+        fn trace_track_descriptors_needed() -> bool;
+
         /// Get the current trace time according to Perfetto's managed monotonic
         /// clock(s).
         fn trace_time_ns() -> u64;

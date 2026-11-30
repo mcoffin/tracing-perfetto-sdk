@@ -1,8 +1,21 @@
 #include "perfetto-bindings.h"
 #include <stdexcept>
 
+// Per-thread, per-session state that Perfetto throws away (and recreates
+// default-initialized) whenever a session's incremental state is cleared, and
+// creates anew for every session that starts.
+struct RustTracingIncrementalState {
+  // Whether this thread has been asked to describe its tracks to this session.
+  bool track_descriptors_requested = false;
+};
+
+struct RustTracingDataSourceTraits : public perfetto::DefaultDataSourceTraits {
+  using IncrementalStateType = RustTracingIncrementalState;
+};
+
 class RustTracingDataSource
-    : public perfetto::DataSource<RustTracingDataSource> {
+    : public perfetto::DataSource<RustTracingDataSource,
+                                  RustTracingDataSourceTraits> {
 public:
   // Empty implementations of these purely virtual methods:
   void OnSetup(const SetupArgs &) override {}
@@ -302,6 +315,18 @@ void trace_track_descriptor_thread(uint64_t parent_uuid, uint64_t track_uuid,
       thread->set_thread_name(thread_name.data(), thread_name.size());
     }
   });
+}
+
+bool trace_track_descriptors_needed() {
+  bool needed = false;
+  RustTracingDataSource::Trace([&](RustTracingDataSource::TraceContext ctx) {
+    auto incremental_state = ctx.GetIncrementalState();
+    if (!incremental_state->track_descriptors_requested) {
+      incremental_state->track_descriptors_requested = true;
+      needed = true;
+    }
+  });
+  return needed;
 }
 
 uint64_t trace_time_ns() { return perfetto::TrackEvent::GetTraceTimeNs(); }

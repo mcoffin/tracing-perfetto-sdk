@@ -1,5 +1,4 @@
 //! The main tracing layer and related utils exposed by this crate.
-use std::sync::atomic;
 use std::{borrow, env, fs, process, sync, thread, time};
 
 #[cfg(feature = "tokio")]
@@ -31,22 +30,14 @@ pub struct Builder<'c> {
     name: &'c str,
 }
 
-struct ThreadLocalCtx {
-    descriptor_sent: atomic::AtomicBool,
-}
-
 struct Inner {
     // Mutex is only held during start and stop, never otherwise
     ffi_session: sync::Mutex<Option<cxx::UniquePtr<ffi::PerfettoTracingSession>>>,
     output_file: sync::Mutex<Option<fs::File>>,
     drop_flush_timeout: time::Duration,
     process_track_uuid: ids::TrackUuid,
-    process_descriptor_sent: atomic::AtomicBool,
-    #[cfg(feature = "tokio")]
-    tokio_descriptor_sent: atomic::AtomicBool,
     #[cfg(feature = "tokio")]
     tokio_track_uuid: ids::TrackUuid,
-    thread_local_ctxs: thread_local::ThreadLocal<ThreadLocalCtx>,
 }
 
 impl SdkLayer {
@@ -105,103 +96,86 @@ impl SdkLayer {
         let drop_flush_timeout = builder.drop_flush_timeout;
 
         let process_track_uuid = ids::TrackUuid::for_process(process::id());
-        let process_descriptor_sent = atomic::AtomicBool::new(false);
-        #[cfg(feature = "tokio")]
-        let tokio_descriptor_sent = atomic::AtomicBool::new(false);
         #[cfg(feature = "tokio")]
         let tokio_track_uuid = ids::TrackUuid::for_tokio();
-        let thread_local_ctxs = thread_local::ThreadLocal::new();
 
         let inner = sync::Arc::new(Inner {
             ffi_session,
             output_file,
             drop_flush_timeout,
             process_track_uuid,
-            process_descriptor_sent,
-            #[cfg(feature = "tokio")]
-            tokio_descriptor_sent,
             #[cfg(feature = "tokio")]
             tokio_track_uuid,
-            thread_local_ctxs,
         });
         Ok(Self { inner })
     }
 
+    /// Describes the process, the calling thread and the Tokio runtime to
+    /// every session that has not heard of them from this thread yet.
+    ///
+    /// Sessions come and go independently of this layer (in system mode any
+    /// consumer of `traced` can start one that enables our data source), so
+    /// the descriptors cannot be sent just once: a session that starts later
+    /// would get events for tracks it knows nothing about.  The descriptors
+    /// reach every active session, which is harmless for those that already
+    /// have them.
     fn ensure_context_known(&self) {
-        self.ensure_process_known();
-        self.ensure_thread_known();
+        if !ffi::trace_track_descriptors_needed() {
+            return;
+        }
+        self.describe_process();
+        self.describe_thread();
         #[cfg(feature = "tokio")]
-        self.ensure_tokio_runtime_known();
+        self.describe_tokio_runtime();
     }
 
-    fn ensure_process_known(&self) {
-        let process_descriptor_sent = self
-            .inner
-            .process_descriptor_sent
-            .fetch_or(true, atomic::Ordering::Relaxed);
+    fn describe_process(&self) {
+        let process_name = env::current_exe()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
 
-        if !process_descriptor_sent {
-            let process_name = env::current_exe()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
+        let process_name = process_name.rsplit("/").next().unwrap_or("");
 
-            let process_name = process_name.rsplit("/").next().unwrap_or("");
-
-            ffi::trace_track_descriptor_process(
-                0,
-                self.inner.process_track_uuid.as_raw(),
-                process_name,
-                process::id(),
-            );
-        }
+        ffi::trace_track_descriptor_process(
+            0,
+            self.inner.process_track_uuid.as_raw(),
+            process_name,
+            process::id(),
+        );
     }
 
-    fn ensure_thread_known(&self) {
-        let thread_local_ctx = self.inner.thread_local_ctxs.get_or(|| ThreadLocalCtx {
-            descriptor_sent: atomic::AtomicBool::new(false),
-        });
-        let thread_descriptor_sent = thread_local_ctx
-            .descriptor_sent
-            .fetch_or(true, atomic::Ordering::Relaxed);
-        if !thread_descriptor_sent {
-            let tid = thread_id();
-            // Fall back to the OS thread name (e.g. set by GLib/C libraries
-            // via pthread_setname_np) for threads created outside Rust, which
-            // carry no Rust-side name.
-            let thread_name = thread::current()
-                .name()
-                .map(|s| s.to_owned())
-                .or_else(ids::os_thread_name)
-                .unwrap_or_else(|| format!("(unnamed thread {tid})"));
-            ffi::trace_track_descriptor_thread(
-                self.inner.process_track_uuid.as_raw(),
-                ids::TrackUuid::for_thread(tid).as_raw(),
-                process::id(),
-                &thread_name,
-                tid as u32,
-            );
-        }
+    fn describe_thread(&self) {
+        let tid = thread_id();
+        // Fall back to the OS thread name (e.g. set by GLib/C libraries
+        // via pthread_setname_np) for threads created outside Rust, which
+        // carry no Rust-side name.
+        let thread_name = thread::current()
+            .name()
+            .map(|s| s.to_owned())
+            .or_else(ids::os_thread_name)
+            .unwrap_or_else(|| format!("(unnamed thread {tid})"));
+        ffi::trace_track_descriptor_thread(
+            self.inner.process_track_uuid.as_raw(),
+            ids::TrackUuid::for_thread(tid).as_raw(),
+            process::id(),
+            &thread_name,
+            tid as u32,
+        );
     }
 
     #[cfg(feature = "tokio")]
-    fn ensure_tokio_runtime_known(&self) {
+    fn describe_tokio_runtime(&self) {
         // Bogus thread ID; this is unlikely to ever be an actually real thread ID.
         const TOKIO_THREAD_ID: u32 = (i32::MAX - 1) as u32;
 
-        let tokio_descriptor_sent = self
-            .inner
-            .tokio_descriptor_sent
-            .fetch_or(true, atomic::Ordering::Relaxed);
-        if !tokio_descriptor_sent {
-            ffi::trace_track_descriptor_thread(
-                self.inner.process_track_uuid.as_raw(),
-                self.inner.tokio_track_uuid.as_raw(),
-                process::id(),
-                "tokio-runtime",
-                TOKIO_THREAD_ID,
-            );
-        }
+        ffi::trace_track_descriptor_thread(
+            self.inner.process_track_uuid.as_raw(),
+            self.inner.tokio_track_uuid.as_raw(),
+            process::id(),
+            "tokio-runtime",
+            TOKIO_THREAD_ID,
+        );
     }
 
     fn pick_trace_track(&self) -> (ids::TrackUuid, flavor::Flavor) {

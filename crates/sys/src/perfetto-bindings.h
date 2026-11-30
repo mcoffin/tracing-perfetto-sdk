@@ -63,6 +63,8 @@ void trace_track_descriptor_thread(uint64_t parent_uuid, uint64_t track_uuid,
                                    uint32_t process_pid, rust::Str thread_name,
                                    uint32_t thread_tid);
 
+bool trace_track_descriptors_needed();
+
 uint64_t trace_time_ns();
 
 uint32_t trace_clock_id();

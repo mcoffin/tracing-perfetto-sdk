@@ -1129,7 +1129,6 @@ dependencies = [
  "prost",
  "serde_yaml",
  "thiserror 2.0.17",
- "thread_local",
  "tokio",
  "tracing",
  "tracing-appender",

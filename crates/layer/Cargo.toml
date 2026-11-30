@@ -14,7 +14,6 @@ nix = { workspace = true, features = ["time"] }
 os-id.workspace = true
 prost.workspace = true
 thiserror.workspace = true
-thread_local.workspace = true
 tokio = { workspace = true, optional = true }
 tracing.workspace = true
 tracing-perfetto-sdk-schema.workspace = true
